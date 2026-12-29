@@ -500,6 +500,7 @@
     .field input[type="text"],
     .field input[type="number"],
     .field input[type="date"],
+    .field input[type="email"],
     .field textarea {
       display: block;
       width: 100%;
@@ -518,7 +519,8 @@
     }
     .field input[type="text"],
     .field input[type="number"],
-    .field input[type="date"] {
+    .field input[type="date"],
+    .field input[type="email"] {
       height: 46px;
       padding: 8px 13px;
     }
@@ -1280,6 +1282,77 @@
     .toast-action:hover { background: rgba(228, 177, 112, .27); }
 
     /* ============================================================
+       Sign-in modal (email magic link)
+       ============================================================ */
+    .signin-modal {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      background: rgba(27, 15, 9, .56);
+      backdrop-filter: blur(3px);
+      -webkit-backdrop-filter: blur(3px);
+    }
+    .signin-card {
+      position: relative;
+      width: min(432px, 100%);
+      max-height: calc(100dvh - 40px);
+      overflow-y: auto;
+      padding: 26px 24px 22px;
+      border: 1px solid rgba(255, 255, 255, .55);
+      border-radius: 22px;
+      background: linear-gradient(180deg, #fffcf7 0%, #fbf3e7 100%);
+      box-shadow: 0 30px 60px -24px rgba(27, 15, 9, .55);
+      animation: signinPop .26s var(--ease-out);
+    }
+    @keyframes signinPop {
+      from { opacity: 0; transform: translateY(10px) scale(.985); }
+      to { opacity: 1; transform: none; }
+    }
+    .signin-close {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      display: grid;
+      place-items: center;
+      width: 32px;
+      height: 32px;
+      border: 1px solid var(--line);
+      border-radius: 50%;
+      background: #fff;
+      color: var(--ink-soft);
+      cursor: pointer;
+      transition: background .2s ease, border-color .2s ease;
+    }
+    .signin-close:hover { background: #f7ebdd; border-color: #c8a582; }
+    .signin-close .icon { width: 15px; height: 15px; }
+    .signin-title {
+      margin: 2px 0 6px;
+      font-family: var(--font-display);
+      font-size: 21px;
+      line-height: 1.5;
+      color: var(--ink);
+    }
+    .signin-desc { margin: 0 0 18px; font-size: 13.5px; line-height: 1.85; color: var(--muted); }
+    .signin-status {
+      margin: 12px 0 0;
+      padding: 9px 12px;
+      border-radius: 12px;
+      background: rgba(228, 177, 112, .16);
+      color: var(--ink-soft);
+      font-size: 12.5px;
+      line-height: 1.7;
+      overflow-wrap: anywhere;
+    }
+    .signin-status.is-error { background: var(--danger-soft); color: var(--danger); }
+    .signin-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 18px; }
+    .signin-actions .btn-primary,
+    .signin-actions .btn-secondary { min-height: 44px; }
+    @media (prefers-reduced-motion: reduce) { .signin-card { animation: none; } }
+
+    /* ============================================================
        Responsive
        ============================================================ */
     @media (max-width: 1080px) {
@@ -1303,6 +1376,7 @@
       .field input[type="text"],
       .field input[type="number"],
       .field input[type="date"],
+      .field input[type="email"],
       .field textarea,
       .search-box input { font-size: 16px; }
 
@@ -1838,6 +1912,29 @@
     <button type="button" class="toast-action" id="toastAction" hidden></button>
   </div>
 
+  <!-- Sign-in modal (email magic link) -->
+  <div class="signin-modal" id="signInModal" role="dialog" aria-modal="true" aria-labelledby="signInTitle" hidden>
+    <div class="signin-card">
+      <button type="button" class="signin-close" id="signInClose" aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+      <p class="kicker">CLOUD SYNC</p>
+      <h2 class="signin-title" id="signInTitle">Sign in with email</h2>
+      <p class="signin-desc">Enter your email and we&rsquo;ll send a magic link. Tap the link on this device to sync your journal across devices.</p>
+      <form id="signInForm" novalidate>
+        <div class="field">
+          <label for="signInEmail">Email address</label>
+          <input type="email" id="signInEmail" name="email" placeholder="you@example.com" autocomplete="email" inputmode="email" spellcheck="false" required>
+        </div>
+        <p class="signin-status" id="signInStatus" role="status" aria-live="polite" hidden></p>
+        <div class="signin-actions">
+          <button type="button" class="btn-secondary" id="signInCancel">Cancel</button>
+          <button type="submit" class="btn-primary" id="signInSubmit">Send magic link</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <script>
   (() => {
     'use strict';
@@ -1847,7 +1944,15 @@
        ============================================================ */
     const SUPABASE_PROJECT_URL = 'https://sjmobpvxmzgvduqdazif.supabase.co';
     const SUPABASE_PUB_KEY = 'sb_publishable_LmJCAaHQBlz77yBgSYpIMg_TRl5QZJp';
-    const supabase = supabaseClient(SUPABASE_PROJECT_URL, SUPABASE_PUB_KEY);
+    // The supabase-js UMD bundle exposes createClient() on the global `window.supabase`.
+    // The old code called an undefined supabaseClient(), which threw at parse-eval time
+    // and aborted this entire script — so no click handler was ever attached.
+    const supabase = (window.supabase && typeof window.supabase.createClient === 'function')
+      ? window.supabase.createClient(SUPABASE_PROJECT_URL, SUPABASE_PUB_KEY)
+      : null;
+    if (!supabase) {
+      console.error('Supabase SDK failed to load — cloud sync is disabled.');
+    }
 
     let supabaseUser = null;
     let supabaseAuthListeners = [];
@@ -1855,6 +1960,7 @@
     // Try to restore session from localStorage (token stored on sign-in)
     (() => {
       try {
+        if (!supabase) return;
         const stored = localStorage.getItem('supabase_auth_token');
         if (stored) {
           supabase.auth.getSession({ persistSession: false }).then(({ data: { session } }) => {
@@ -1868,7 +1974,7 @@
     })();
 
     // Listen for auth state changes
-    supabase.auth.onAuthStateChange((event, session) => {
+    if (supabase) supabase.auth.onAuthStateChange((event, session) => {
       supabaseUser = session?.user ?? null;
       if (event === 'SIGNED_IN') {
         syncShopsFromSupabase();
@@ -1888,7 +1994,7 @@
     }
 
     async function syncShopsFromSupabase() {
-      if (!supabaseUser) return;
+      if (!supabase || !supabaseUser) return;
       try {
         const { data, error } = await supabase
           .from('shops')
@@ -1914,7 +2020,7 @@
     }
 
     async function syncShopsToSupabase() {
-      if (!supabaseUser) return;
+      if (!supabase || !supabaseUser) return;
       try {
         const { error } = await supabase
           .from('shops')
@@ -1939,50 +2045,132 @@
       }
     }
 
-    // Sign in with email magic link
+    // Sign in with email magic link — opens a modal form
     const signInBtn = document.getElementById('signInBtn');
     const topbarSignIn = document.getElementById('topbarSignIn');
+    const signInModal = document.getElementById('signInModal');
+    const signInForm = document.getElementById('signInForm');
+    const signInEmailField = document.getElementById('signInEmail');
+    const signInStatus = document.getElementById('signInStatus');
+    const signInSubmit = document.getElementById('signInSubmit');
+    const signInClose = document.getElementById('signInClose');
+    const signInCancel = document.getElementById('signInCancel');
     let signInEmail = '';
+    let signInPoll = null;
 
-    signInBtn.addEventListener('click', () => {
-      signInEmail = '';
-      // Show prompt for email
-      const email = prompt('Email address for magic link sign-in:');
-      if (!email || !email.trim()) {
-        showToast('Valid email address required', { icon: 'info' });
+    function setSignInStatus(message, isError) {
+      if (!signInStatus) return;
+      signInStatus.textContent = message || '';
+      signInStatus.hidden = !message;
+      signInStatus.classList.toggle('is-error', !!isError);
+    }
+
+    function onSignInKeydown(ev) {
+      if (ev.key === 'Escape') closeSignInModal();
+    }
+
+    function openSignInModal() {
+      if (!signInModal) return;
+      if (!supabase) {
+        showToast('Cloud sync is unavailable — Supabase SDK did not load.', { icon: 'info' });
         return;
       }
-      signInEmail = email.trim();
-      // Send magic link
-      supabase.auth.signInWithOtp({ email: signInEmail }).then(({ error }) => {
-        if (error) {
-          showToast('Error sending magic link: ' + error.message, { icon: 'info' });
-        } else {
-          showToast('Magic link sent to ' + signInEmail + '. Check your email.', { duration: 8000 });
-          // Poll for sign-in state
-          const checkAuth = setInterval(() => {
+      signInModal.hidden = false;
+      setSignInStatus('', false);
+      if (signInEmailField) {
+        if (!signInEmailField.value) signInEmailField.value = signInEmail;
+        window.setTimeout(() => signInEmailField.focus(), 60);
+      }
+      if (signInBtn) signInBtn.setAttribute('aria-expanded', 'true');
+      document.addEventListener('keydown', onSignInKeydown);
+    }
+
+    function closeSignInModal() {
+      if (!signInModal || signInModal.hidden) return;
+      signInModal.hidden = true;
+      setSignInStatus('', false);
+      if (signInSubmit) signInSubmit.disabled = false;
+      if (signInBtn) {
+        signInBtn.setAttribute('aria-expanded', 'false');
+        signInBtn.focus();
+      }
+      document.removeEventListener('keydown', onSignInKeydown);
+    }
+
+    function isValidEmail(value) {
+      return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+    }
+
+    if (signInBtn) {
+      signInBtn.setAttribute('aria-haspopup', 'dialog');
+      signInBtn.setAttribute('aria-expanded', 'false');
+      signInBtn.addEventListener('click', openSignInModal);
+    }
+    if (signInClose) signInClose.addEventListener('click', closeSignInModal);
+    if (signInCancel) signInCancel.addEventListener('click', closeSignInModal);
+    if (signInModal) {
+      signInModal.addEventListener('click', (ev) => {
+        if (ev.target === signInModal) closeSignInModal();
+      });
+    }
+
+    if (signInForm) {
+      signInForm.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        if (!supabase) {
+          setSignInStatus('Cloud sync is unavailable — Supabase SDK did not load.', true);
+          return;
+        }
+        const email = (signInEmailField.value || '').trim();
+        if (!isValidEmail(email)) {
+          setSignInStatus('Enter a valid email address.', true);
+          signInEmailField.focus();
+          return;
+        }
+        signInEmail = email;
+        signInSubmit.disabled = true;
+        setSignInStatus('Sending magic link…', false);
+        supabase.auth.signInWithOtp({
+          email,
+          options: { emailRedirectTo: window.location.origin + window.location.pathname }
+        }).then(({ error }) => {
+          signInSubmit.disabled = false;
+          if (error) {
+            setSignInStatus('Error sending magic link: ' + error.message, true);
+            showToast('Error sending magic link: ' + error.message, { icon: 'info' });
+            return;
+          }
+          setSignInStatus('Magic link sent to ' + email + '. Check your inbox and open the link on this device.', false);
+          showToast('Magic link sent to ' + email + '. Check your email.', { duration: 8000 });
+          if (signInPoll) clearInterval(signInPoll);
+          const startedAt = Date.now();
+          signInPoll = setInterval(() => {
             supabase.auth.getSession().then(({ data: { session } }) => {
               if (session) {
-                clearInterval(checkAuth);
+                clearInterval(signInPoll);
+                signInPoll = null;
+                closeSignInModal();
                 showToast('Signed in successfully! Syncing your data...', { duration: 5000 });
                 syncShopsFromSupabase();
               }
             });
-          }, 1000);
-          setTimeout(() => {
-            clearInterval(checkAuth);
-            showToast('Sign-in check timed out. Try again.', { icon: 'info' });
-          }, 15000);
-        }
+            if (Date.now() - startedAt > 60000) {
+              clearInterval(signInPoll);
+              signInPoll = null;
+            }
+          }, 2000);
+        });
       });
-    });
+    }
 
     // Also auto-check auth state on load
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      if (session) {
-        syncShopsFromSupabase();
-      }
-    });
+    if (supabase) {
+      supabase.auth.getSession().then(({ data: { session } }) => {
+        if (session) {
+          syncShopsFromSupabase();
+        }
+      });
+    }
 
     // Export/import backup now also includes user_id for supabase sync
     const originalExportBackup = exportBackup;
