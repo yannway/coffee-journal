@@ -827,6 +827,11 @@
     .mini-btn:active { transform: translateY(1px); }
     .mini-btn .icon { width: 14px; height: 14px; }
     .mini-btn:disabled { opacity: .55; cursor: default; }
+    .mini-btn.is-signed-in {
+      background: rgba(228, 177, 112, .26);
+      border-color: #c8a582;
+      color: #5a3a1e;
+    }
 
     .cards {
       display: grid;
@@ -1616,7 +1621,7 @@
       </div>
       <!-- Cloud sync / sign in -->
       <div class="topbar-signin" id="topbarSignIn" aria-label="Cloud sync">
-        <span class="topbar-signin-label">cloud sync</span>
+        <span class="topbar-signin-label" id="topbarSignInLabel">cloud sync</span>
         <button type="button" class="mini-btn" id="signInBtn" aria-label="Sign in with email">
           <svg class="icon"><use href="#i-lock"></use></svg>
           <span>Sign in</span>
@@ -1948,7 +1953,16 @@
     // The old code called an undefined supabaseClient(), which threw at parse-eval time
     // and aborted this entire script — so no click handler was ever attached.
     const supabase = (window.supabase && typeof window.supabase.createClient === 'function')
-      ? window.supabase.createClient(SUPABASE_PROJECT_URL, SUPABASE_PUB_KEY)
+      ? window.supabase.createClient(SUPABASE_PROJECT_URL, SUPABASE_PUB_KEY, {
+          auth: {
+            persistSession: true,
+            autoRefreshToken: true,
+            detectSessionInUrl: true,
+            // Magic links come back as #access_token=… so any device (phone or laptop)
+            // can complete sign-in and then reuse the persisted session.
+            flowType: 'implicit'
+          }
+        })
       : null;
     if (!supabase) {
       console.error('Supabase SDK failed to load — cloud sync is disabled.');
@@ -1956,34 +1970,180 @@
 
     let supabaseUser = null;
     let supabaseAuthListeners = [];
+    let syncErrorShown = false;
+    let authSyncInFlight = false;
 
-    // Try to restore session from localStorage (token stored on sign-in)
-    (() => {
-      try {
-        if (!supabase) return;
-        const stored = localStorage.getItem('supabase_auth_token');
-        if (stored) {
-          supabase.auth.getSession({ persistSession: false }).then(({ data: { session } }) => {
-            supabaseUser = session?.user ?? null;
-            if (supabaseUser) {
-              syncShopsFromSupabase();
-            }
-          });
-        }
-      } catch (e) {}
-    })();
+    /* ---------- local entry  ↔  database row mapping ---------- */
 
-    // Listen for auth state changes
-    if (supabase) supabase.auth.onAuthStateChange((event, session) => {
-      supabaseUser = session?.user ?? null;
-      if (event === 'SIGNED_IN') {
-        syncShopsFromSupabase();
-      } else if (event === 'SIGNED_OUT') {
-        // Keep localStorage as-is when signed out; new entries will only go to localStorage
+    // The shops table uses a UUID primary key; legacy/sample ids like "sample-ristr8to"
+    // would be rejected. Map any non-UUID id deterministically so the same local entry
+    // always resolves to the same row.
+    function asUuid(value) {
+      const str = String(value || '');
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str)) return str.toLowerCase();
+      let h1 = 0x811c9dc5, h2 = 0x811c9dc5;
+      for (let i = 0; i < str.length; i++) {
+        const c = str.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ (c + 7 + i), 0x85ebca6b) >>> 0;
       }
-      // Notify UI
-      supabaseAuthListeners.forEach(cb => cb(event, supabaseUser));
-    });
+      const hex = (n) => (n >>> 0).toString(16).padStart(8, '0');
+      const s = hex(h1) + hex(h2) + hex(Math.imul(h1 ^ h2, 0x9e3779b9) >>> 0) + hex((h1 + h2 + 0x165667b1) >>> 0);
+      return s.slice(0, 8) + '-' + s.slice(8, 12) + '-4' + s.slice(13, 16) + '-a' + s.slice(17, 20) + '-' + s.slice(20, 32);
+    }
+
+    function shopToRow(shop, userId) {
+      const created = Number(shop.createdAt);
+      return {
+        id: asUuid(shop.id),
+        user_id: userId,
+        name: String(shop.name || '').slice(0, 80),
+        city: String(shop.city || '').slice(0, 60),
+        date_visited: shop.dateVisited,
+        coffee: String(shop.coffee || '').slice(0, 80),
+        price: Math.max(0, Math.round(Number(shop.price) || 0)),
+        rating: Math.min(5, Math.max(1, Math.round(Number(shop.rating) || 1))),
+        notes: String(shop.notes || ''),
+        created_at: new Date(Number.isFinite(created) ? created : Date.now()).toISOString()
+      };
+    }
+
+    function rowToShop(row) {
+      const created = row.created_at ? Date.parse(row.created_at) : NaN;
+      return normalizeShop({
+        id: row.id,
+        name: row.name,
+        city: row.city,
+        dateVisited: row.date_visited,
+        coffee: row.coffee,
+        price: row.price,
+        rating: row.rating,
+        notes: row.notes,
+        createdAt: Number.isFinite(created) ? created : Date.now()
+      });
+    }
+
+    function reportSyncError(context, error) {
+      const message = (error && (error.message || error.error_description || error.details)) || String(error);
+      console.error('[cloud sync] ' + context + ' failed: ' + message, error);
+      if (syncErrorShown) return;
+      syncErrorShown = true;
+      showToast('Cloud sync failed: ' + message, { icon: 'info', duration: 9000 });
+    }
+
+    async function syncShopsFromSupabase() {
+      if (!supabase || !supabaseUser) return false;
+      try {
+        const { data, error } = await supabase
+          .from('shops')
+          .select('*')
+          .eq('user_id', supabaseUser.id);
+        if (error) { reportSyncError('pull', error); return false; }
+
+        const remote = (data || []).map(rowToShop);
+        const remoteIds = new Set(remote.map((s) => String(s.id)));
+        const localOnly = shops.filter((s) => !remoteIds.has(String(s.id)));
+        // Remote wins for the same id; local entries not yet in the cloud are kept
+        // and then uploaded so both devices converge.
+        shops = sortShops([...remote, ...localOnly]);
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(shops)); } catch (e) {}
+        render();
+        if (localOnly.length) await syncShopsToSupabase();
+        syncErrorShown = false;
+        return true;
+      } catch (err) {
+        reportSyncError('pull', err);
+        return false;
+      }
+    }
+
+    async function syncShopsToSupabase() {
+      if (!supabase || !supabaseUser || !shops.length) return;
+      try {
+        const { error } = await supabase
+          .from('shops')
+          .upsert(shops.map((shop) => shopToRow(shop, supabaseUser.id)), { onConflict: 'id' });
+        if (error) { reportSyncError('push', error); return; }
+        syncErrorShown = false;
+      } catch (err) {
+        reportSyncError('push', err);
+      }
+    }
+
+    async function deleteShopFromSupabase(id) {
+      if (!supabase || !supabaseUser) return;
+      try {
+        const { error } = await supabase
+          .from('shops')
+          .delete()
+          .eq('id', asUuid(id))
+          .eq('user_id', supabaseUser.id);
+        if (error) reportSyncError('delete', error);
+      } catch (err) {
+        reportSyncError('delete', err);
+      }
+    }
+
+    /* ---------- signed-in UI ---------- */
+
+    function updateAuthUI() {
+      const signedIn = !!supabaseUser;
+      const email = signedIn ? (supabaseUser.email || '') : '';
+      const btn = document.getElementById('signInBtn');
+      if (btn) {
+        const label = btn.querySelector('span');
+        const iconUse = btn.querySelector('use');
+        if (label) label.textContent = signedIn ? 'Sign out' : 'Sign in';
+        if (iconUse) iconUse.setAttribute('href', signedIn ? '#i-check' : '#i-lock');
+        btn.classList.toggle('is-signed-in', signedIn);
+        btn.setAttribute('aria-label', signedIn ? ('Signed in as ' + (email || 'your account') + '. Sign out.') : 'Sign in with email');
+        btn.setAttribute('title', signedIn ? ('Signed in as ' + (email || 'your account')) : 'Sign in with email');
+      }
+      const topLabel = document.getElementById('topbarSignInLabel');
+      if (topLabel) topLabel.textContent = signedIn ? (email || 'signed in') : 'cloud sync';
+    }
+
+    /* ---------- auth event handling ---------- */
+
+    async function handleAuthEvent(event, session) {
+      const user = (session && session.user) || null;
+      const wasSignedIn = !!supabaseUser;
+      supabaseUser = user;
+      updateAuthUI();
+
+      if (user && !authSyncInFlight) {
+        authSyncInFlight = true;
+        try {
+          if (event === 'SIGNED_IN' && !wasSignedIn) {
+            showToast('Signed in as ' + (user.email || 'your account') + ' — syncing…', { duration: 4000 });
+          }
+          await syncShopsFromSupabase();
+        } finally {
+          authSyncInFlight = false;
+        }
+      }
+      supabaseAuthListeners.forEach((cb) => cb(event, user));
+    }
+
+    if (supabase) {
+      // supabase-js keeps its auth lock held while this callback runs, so any
+      // supabase.from()/getSession() call made synchronously here can deadlock.
+      // Hand the real work to the next tick.
+      supabase.auth.onAuthStateChange((event, session) => {
+        window.setTimeout(() => { handleAuthEvent(event, session); }, 0);
+      });
+
+      // Picks up the persisted session, and on return from the email magic link
+      // the #access_token fragment that detectSessionInUrl parses.
+      supabase.auth.getSession().then(({ data, error }) => {
+        if (error) {
+          console.error('[auth] getSession failed', error);
+          return;
+        }
+        handleAuthEvent('INITIAL_SESSION', data.session || null);
+      }).catch((err) => console.error('[auth] getSession threw', err));
+    }
+    updateAuthUI();
 
     function subscribeAuth(cb) {
       supabaseAuthListeners.push(cb);
@@ -1991,58 +2151,6 @@
         const idx = supabaseAuthListeners.indexOf(cb);
         if (idx !== -1) supabaseAuthListeners.splice(idx, 1);
       };
-    }
-
-    async function syncShopsFromSupabase() {
-      if (!supabase || !supabaseUser) return;
-      try {
-        const { data, error } = await supabase
-          .from('shops')
-          .select('*')
-          .eq('user_id', supabaseUser.id);
-        if (!error && data && Array.isArray(data)) {
-          // Merge: supabase data takes precedence for same ids, local-only entries kept
-          const localIds = new Set(shops.map(s => String(s.id)));
-          const merged = [...data];
-          shops.forEach(localShop => {
-            if (!localIds.has(localShop.id)) {
-              // New local shop not in supabase, keep it
-              merged.push(localShop);
-            }
-          });
-          shops = merged;
-          saveShops(); // persist merged result to localStorage
-          render();
-        }
-      } catch (err) {
-        // Supabase not fully ready or network issue; keep using localStorage
-      }
-    }
-
-    async function syncShopsToSupabase() {
-      if (!supabase || !supabaseUser) return;
-      try {
-        const { error } = await supabase
-          .from('shops')
-          .upsert(shops.map(shop => ({
-            id: shop.id,
-            user_id: supabaseUser.id,
-            name: shop.name,
-            city: shop.city,
-            date_visited: shop.dateVisited,
-            coffee: shop.coffee,
-            price: shop.price,
-            rating: shop.rating,
-            notes: shop.notes,
-            created_at: new Date(shop.createdAt).toISOString()
-          })));
-        if (!error) {
-          // Success - localStorage already has the data
-          render();
-        }
-      } catch (err) {
-        // Network/error; localStorage continues as offline cache
-      }
     }
 
     // Sign in with email magic link — opens a modal form
@@ -2101,10 +2209,33 @@
       return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
     }
 
+    async function signOutNow() {
+      if (!supabase) return;
+      try {
+        const { error } = await supabase.auth.signOut();
+        if (error) {
+          showToast('Sign out failed: ' + (error.message || error), { icon: 'info' });
+          return;
+        }
+        supabaseUser = null;
+        updateAuthUI();
+        showToast('Signed out — your entries stay on this device.', { duration: 5000 });
+      } catch (err) {
+        showToast('Sign out failed: ' + (err.message || err), { icon: 'info' });
+      }
+    }
+
     if (signInBtn) {
       signInBtn.setAttribute('aria-haspopup', 'dialog');
       signInBtn.setAttribute('aria-expanded', 'false');
-      signInBtn.addEventListener('click', openSignInModal);
+      signInBtn.addEventListener('click', () => {
+        // Signed in: the same button signs the user out.
+        if (supabaseUser) {
+          signOutNow();
+          return;
+        }
+        openSignInModal();
+      });
     }
     if (signInClose) signInClose.addEventListener('click', closeSignInModal);
     if (signInCancel) signInCancel.addEventListener('click', closeSignInModal);
@@ -2151,7 +2282,6 @@
                 signInPoll = null;
                 closeSignInModal();
                 showToast('Signed in successfully! Syncing your data...', { duration: 5000 });
-                syncShopsFromSupabase();
               }
             });
             if (Date.now() - startedAt > 60000) {
@@ -2163,14 +2293,7 @@
       });
     }
 
-    // Also auto-check auth state on load
-    if (supabase) {
-      supabase.auth.getSession().then(({ data: { session } }) => {
-        if (session) {
-          syncShopsFromSupabase();
-        }
-      });
-    }
+    // (Session restore + initial pull are handled by handleAuthEvent above.)
 
     // Export/import backup now also includes user_id for supabase sync
     const originalExportBackup = exportBackup;
@@ -2325,7 +2448,11 @@
       if (window.crypto && typeof window.crypto.randomUUID === 'function') {
         return window.crypto.randomUUID();
       }
-      return `shop-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
+      // Fallback must still be a UUID: the shops table has a uuid primary key.
+      const hex = (n) => (n >>> 0).toString(16).padStart(8, '0');
+      const r = () => Math.floor(Math.random() * 0xffffffff);
+      const s = hex(r()) + hex(r()) + hex(r()) + hex(r());
+      return s.slice(0, 8) + '-' + s.slice(8, 12) + '-4' + s.slice(13, 16) + '-a' + s.slice(17, 20) + '-' + s.slice(20, 32);
     }
 
     function clampRating(value) {
@@ -2344,7 +2471,7 @@
 
     function normalizeShop(raw) {
       return {
-        id: String(raw.id || makeId()),
+        id: asUuid(raw.id || makeId()),
         name: String(raw.name || '').trim().slice(0, 80),
         city: String(raw.city || '').trim().slice(0, 60),
         dateVisited: isValidISODate(raw.dateVisited) ? raw.dateVisited : toISODate(),
@@ -2823,6 +2950,7 @@
       const [removed] = shops.splice(index, 1);
       pendingUndo = removed;
       saveShops();
+      deleteShopFromSupabase(removed.id);
       render();
 
       showToast(`“${truncate(removed.name, 28)}” ကို ဖျက်ပြီးပါပြီ`, {
